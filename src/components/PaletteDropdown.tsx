@@ -61,7 +61,7 @@ export default function PaletteDropdown() {
 
   const sorted = useMemo(() => {
     const mode = PALETTE_SORTS[sortIndex].id;
-    return palette.slice().sort((a, b) => {
+    const result = palette.slice().sort((a, b) => {
       const pctA = a.count > 0 ? (donePerColor.get(a.dmcIndex) ?? 0) / a.count : 0;
       const pctB = b.count > 0 ? (donePerColor.get(b.dmcIndex) ?? 0) / b.count : 0;
       switch (mode) {
@@ -80,7 +80,17 @@ export default function PaletteDropdown() {
           return b.count - a.count || numKey(a) - numKey(b);
       }
     });
-  }, [palette, sortIndex, donePerColor]);
+    // Always bubble the active color to the top so eyedropper picks are
+    // immediately visible regardless of sort mode or list length.
+    if (activeColorId) {
+      const idx = result.findIndex((e) => e.color.id === activeColorId);
+      if (idx > 0) {
+        const [picked] = result.splice(idx, 1);
+        result.unshift(picked);
+      }
+    }
+    return result;
+  }, [palette, sortIndex, donePerColor, activeColorId]);
 
   function handleRowClick(colorId: string) {
     if (swapFromId === null) {
