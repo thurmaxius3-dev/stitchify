@@ -7,10 +7,15 @@ type AuthMode = 'none' | 'signin' | 'signup';
 
 export default function SettingsView() {
   const [keepScreenOn, setKeepScreenOn] = useState(true);
-  const cloudUser       = useStore((s) => s.cloudUser);
-  const cloudSyncEnabled = useStore((s) => s.cloudSyncEnabled);
-  const cloudRestoring   = useStore((s) => s.cloudRestoring);
-  const setCloudSync     = useStore((s) => s.setCloudSync);
+  const cloudUser          = useStore((s) => s.cloudUser);
+  const cloudSyncEnabled   = useStore((s) => s.cloudSyncEnabled);
+  const cloudRestoring     = useStore((s) => s.cloudRestoring);
+  const setCloudSync       = useStore((s) => s.setCloudSync);
+  const isPro              = useStore((s) => s.isPro);
+  const activateProPreview = useStore((s) => s.activateProPreview);
+
+  const DEV_EMAILS = ['thurmaxius3@gmail.com'];
+  const isDevUser  = DEV_EMAILS.includes(cloudUser?.email ?? '');
 
   const [authMode, setAuthMode] = useState<AuthMode>('none');
   const [email, setEmail] = useState('');
@@ -114,6 +119,31 @@ export default function SettingsView() {
                 className="w-5 h-5 accent-teal-500 flex-shrink-0 mt-1"
               />
             </div>
+
+            {/* Dev-only Pro toggle — only visible to developer account */}
+            {isDevUser && (
+              <div className="settings-row">
+                <div>
+                  <div className="font-medium text-gray-800">
+                    Pro access
+                    {isPro && <span className="ml-2 text-xs font-semibold text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded">ACTIVE</span>}
+                  </div>
+                  <p className="text-xs text-gray-400">Developer mode — bypasses payment</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={isPro
+                    ? () => { localStorage.removeItem('stitchify_pro'); window.location.reload(); }
+                    : activateProPreview
+                  }
+                  className={`text-sm font-semibold flex-shrink-0 px-3 py-1 rounded-lg ${
+                    isPro ? 'text-gray-500 bg-gray-100' : 'text-white bg-indigo-600'
+                  }`}
+                >
+                  {isPro ? 'Deactivate' : 'Activate'}
+                </button>
+              </div>
+            )}
           </>
         ) : (
           <>
