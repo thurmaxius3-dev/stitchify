@@ -30,6 +30,8 @@ export class CanvasRenderer {
     this.lastPan = { x: 0, y: 0 };
     this.pinchStartDist = 0;
     this.pinchStartZoom = 1;
+    this.pinchFocalX = 0;
+    this.pinchFocalY = 0;
     this.touchStart = null;
     this.scrollRaf = null;
     this.disposers = [];
@@ -286,11 +288,45 @@ export class CanvasRenderer {
     this.pinchStartDist = 0;
   }
 
+  /**
+   * Zoom around a focal point so the pixel under the pointer/pinch stays fixed.
+   *
+   * Formula (per axis):
+   *   scrollAfter = (scrollBefore + focalOffset) * (newZoom / oldZoom) - focalOffset
+   *
+   * where focalOffset = pointer position relative to the scroll container's
+   * top-left corner (i.e. clientX - rect.left, accounting for ruler).
+   */
+  zoomAroundPoint(newZoom: number, focalX: number, focalY: number) {
+    const s = this.getState();
+    const oldZoom   = s.zoom;
+    const oldCellPx = s.cellSize * oldZoom;
+
+    s.setZoom(newZoom);
+
+    // setZoom clamps — read the actual applied zoom back from the store
+    const appliedZoom  = this.getState().zoom;
+    const newCellPx    = s.cellSize * appliedZoom;
+    const scale        = newCellPx / oldCellPx;
+
+    const el  = this.scrollEl;
+    const rect = el.getBoundingClientRect();
+
+    // focalX/Y are already in scroll-container coordinates (passed from caller)
+    const offsetX = focalX - rect.left;
+    const offsetY = focalY - rect.top;
+
+    el.scrollLeft = (el.scrollLeft + offsetX) * scale - offsetX;
+    el.scrollTop  = (el.scrollTop  + offsetY) * scale - offsetY;
+  }
+
   onWheel(e) {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      const s = this.getState();
-      s.setZoom(s.zoom + (e.deltaY > 0 ? -0.15 : 0.15));
+      const s      = this.getState();
+      const delta  = e.deltaY > 0 ? -0.15 : 0.15;
+      const newZ   = Math.min(5, Math.max(0.25, s.zoom + delta));
+      this.zoomAroundPoint(newZ, e.clientX, e.clientY);
     }
   }
 
@@ -301,18 +337,23 @@ export class CanvasRenderer {
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY
       );
-      this.pinchStartZoom = this.getState().zoom;
+      this.pinchStartZoom  = this.getState().zoom;
+      // Record midpoint of the two fingers as the focal point
+      this.pinchFocalX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      this.pinchFocalY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
     }
   }
 
   onPinchMove(e) {
     if (e.touches.length === 2 && this.pinchStartDist) {
       e.preventDefault();
-      const dist = Math.hypot(
+      const dist   = Math.hypot(
         e.touches[0].clientX - e.touches[1].clientX,
         e.touches[0].clientY - e.touches[1].clientY
       );
-      this.getState().setZoom(this.pinchStartZoom * (dist / this.pinchStartDist));
+      const newZ = this.pinchStartZoom * (dist / this.pinchStartDist);
+      // Keep using the original pinch focal point so the image doesn't drift
+      this.zoomAroundPoint(newZ, this.pinchFocalX ?? e.touches[0].clientX, this.pinchFocalY ?? e.touches[0].clientY);
     }
   }
 
