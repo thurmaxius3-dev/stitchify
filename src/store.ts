@@ -38,7 +38,7 @@ import {
   goalProgress,
   type StreakData,
 } from './lib/streaks';
-import { supabase, onAuthStateChange, fetchCloudProjects } from './lib/supabase';
+import { supabase, onAuthStateChange, fetchCloudProjects, deleteCloudProject } from './lib/supabase';
 import {
   claimLock, releaseLock, renewLock, takeOverLock,
   RENEW_INTERVAL_MS,
@@ -691,6 +691,15 @@ export const useStore = create<StitchifyState>((set, get) => ({
   deleteProject: async (projectId) => {
     await dbDeleteProject(projectId);
     set((s) => ({ savedProjects: s.savedProjects.filter((p) => p.id !== projectId) }));
+
+    // Also remove from Supabase so it doesn't get resurrected on the next
+    // cold-start restore or foreground sync from another device.
+    const { cloudUser } = get();
+    if (cloudUser) {
+      deleteCloudProject(projectId).catch((err) => {
+        console.error('[Stitchify] Failed to delete cloud project:', err);
+      });
+    }
   },
 
   renameProject: async (projectId, newName) => {
