@@ -70,6 +70,41 @@ function generateId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/** Current schema version for device backup files. */
+const DEVICE_BACKUP_SCHEMA_VERSION = 1;
+
+export interface DeviceImportResult {
+  ok: boolean;
+  message: string;
+  warnings: string[];
+  projectId?: string;
+}
+
+function slugify(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'pattern';
+}
+
+/** Local-time timestamp for backup filenames, e.g. 2026-07-17-1435. */
+function backupTimestamp(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+function triggerDownload(filename: string, json: string): void {
+  const blob = new Blob([json], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 /** Build a SavedProject snapshot from the current store state. */
 function buildSnapshot(s: StitchifyState): SavedProject {
   // Count done stitches directly from the live Uint8Array — never trust
@@ -211,6 +246,8 @@ export interface StitchifyState {
   exportPng: (cellSize?: number, showDone?: boolean) => void;
   exportJson: () => void;
   exportPdf: (cellSize?: number, showDone?: boolean) => Promise<void>;
+  saveToDevice: () => void;
+  loadFromDevice: (file: File) => Promise<DeviceImportResult>;
   // Sections
   sections: PatternSection[];
   addSection: (section: Omit<PatternSection, 'id'>) => void;
@@ -1061,6 +1098,134 @@ export const useStore = create<StitchifyState>((set, get) => ({
     });
 
     pdf.save(`${name}.pdf`);
+  },
+
+  // ── Manual "Save to Device" backup (decoupled from cloud sync) ──────────
+  saveToDevice: () => {
+    const s = get();
+    // Reuse the same full snapshot the auto-save uses so nothing is missed:
+    // grid matrix, all completed stitches, colors, progress counters, origin.
+    const snapshot = buildSnapshot(s);
+    const colorsUsed = s.projectPalette.map((e) => ({
+      code: e.color.code,
+      name: e.color.name,
+      hex: e.color.hex,
+      count: e.count,
+    }));
+    const backup = {
+      format: 'stitchify-project-backup',
+      schemaVersion: DEVICE_BACKUP_SCHEMA_VERSION,
+      exportedAt: new Date().toISOString(),
+      project: snapshot,
+      meta: {
+        progressPct: Math.round((snapshot.progress || 0) * 1000) / 10,
+        colorsUsed,
+      },
+    };
+    const filename = `stitchify-${slugify(snapshot.name)}-${backupTimestamp()}.json`;
+    triggerDownload(filename, JSON.stringify(backup, null, 2));
+  },
+
+  // ── Manual "Load from Device" restore (recover progress from a backup) ──
+  loadFromDevice: async (file) => {
+    const warnings: string[] = [];
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await file.text());
+    } catch {
+      return { ok: false, message: 'That file is not valid JSON.', warnings };
+    }
+
+    // Accept either the wrapped backup format or a bare project object.
+    const root = raw as Record<string, unknown>;
+    const src = (root && typeof root === 'object' && 'project' in root
+      ? (root.project as Record<string, unknown>)
+      : root) as Record<string, unknown>;
+
+    if (!src || typeof src !== 'object') {
+      return { ok: false, message: 'Unrecognized backup file.', warnings };
+    }
+
+    const fileSchema = typeof root?.schemaVersion === 'number' ? root.schemaVersion : null;
+    if (fileSchema != null && fileSchema > DEVICE_BACKUP_SCHEMA_VERSION) {
+      warnings.push(
+        `Backup was made with a newer app version (schema v${fileSchema}); some data may not load.`
+      );
+    }
+
+    // Core required fields — without these there is no pattern to restore.
+    const width = Number(src.width);
+    const height = Number(src.height);
+    const matrix = Array.isArray(src.matrix) ? (src.matrix as number[]).map(Number) : null;
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      return { ok: false, message: 'Backup is missing valid pattern dimensions.', warnings };
+    }
+    if (!matrix || matrix.length !== width * height) {
+      return {
+        ok: false,
+        message: 'Backup pattern grid is missing or does not match its dimensions.',
+        warnings,
+      };
+    }
+
+    // Progress grid — warn (don't fail) if it's absent or the wrong size.
+    let doneMatrix = Array.isArray(src.doneMatrix) ? (src.doneMatrix as number[]).map(Number) : null;
+    if (!doneMatrix) {
+      warnings.push('No completed-stitch data found; restoring pattern with zero progress.');
+      doneMatrix = new Array(width * height).fill(0);
+    } else if (doneMatrix.length !== width * height) {
+      warnings.push('Completed-stitch data did not match the grid size; progress was reset.');
+      doneMatrix = new Array(width * height).fill(0);
+    }
+
+    const total = width * height;
+    let stitched = 0;
+    for (let i = 0; i < doneMatrix.length; i++) stitched += doneMatrix[i] ? 1 : 0;
+
+    if (typeof src.name !== 'string' || !src.name.trim()) {
+      warnings.push('Backup had no project name; using "Restored pattern".');
+    }
+
+    // Restore under the original id when present so it replaces the clobbered
+    // copy; otherwise mint a new id so we never overwrite an unrelated project.
+    const restoredId = typeof src.id === 'string' && src.id ? src.id : generateId();
+
+    const restored: SavedProject = {
+      id: restoredId,
+      name: typeof src.name === 'string' && src.name.trim() ? src.name.trim() : 'Restored pattern',
+      width,
+      height,
+      colorSystem: typeof src.colorSystem === 'string' ? src.colorSystem : 'DMC',
+      colorCount: Number.isFinite(Number(src.colorCount)) ? Number(src.colorCount) : 0,
+      progress: total > 0 ? stitched / total : 0,
+      stitched,
+      total,
+      matrix,
+      doneMatrix,
+      activeDmcIndices: Array.isArray(src.activeDmcIndices)
+        ? (src.activeDmcIndices as number[]).map(Number)
+        : null,
+      originX: Number.isFinite(Number(src.originX)) ? Number(src.originX) : 0,
+      originY: Number.isFinite(Number(src.originY)) ? Number(src.originY) : 0,
+      updatedAt: Date.now(),
+      syncedAt: null,
+    };
+
+    try {
+      await dbSaveProject(restored);
+      await get().refreshSavedProjects();
+      get().loadProject(restored.id);
+    } catch (err) {
+      console.error('[Stitchify] Device restore failed:', err);
+      return { ok: false, message: 'Could not save the restored project locally.', warnings };
+    }
+
+    return {
+      ok: true,
+      message: `Restored "${restored.name}" with ${stitched.toLocaleString()} completed stitches.`,
+      warnings,
+      projectId: restored.id,
+    };
   },
 }));
 
