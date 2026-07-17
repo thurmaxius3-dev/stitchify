@@ -90,6 +90,7 @@ export interface CloudProject {
   origin_x: number;
   origin_y: number;
   updated_at: string;
+  revision: number;
 }
 
 function toCloud(p: SavedProject, userId: string): CloudProject {
@@ -110,6 +111,7 @@ function toCloud(p: SavedProject, userId: string): CloudProject {
     origin_x: p.originX,
     origin_y: p.originY,
     updated_at: new Date(p.updatedAt).toISOString(),
+    revision: p.revision ?? 0,
   };
 }
 
@@ -131,22 +133,86 @@ export function fromCloud(c: CloudProject): SavedProject {
     originY: c.origin_y,
     updatedAt: new Date(c.updated_at).getTime(),
     syncedAt: Date.now(),
+    // A pulled copy is, by definition, in sync with the cloud at this revision.
+    revision: c.revision ?? 0,
+    syncedRevision: c.revision ?? 0,
   };
 }
 
+export type PushResult =
+  | { status: 'pushed' }
+  | { status: 'conflict'; cloudRevision: number }
+  | { status: 'error' }
+  | { status: 'skipped' };
+
+/**
+ * Push a project to the cloud using optimistic concurrency on `revision`.
+ *
+ * Guarantee: a write only lands if it strictly advances the cloud copy's
+ * revision. A stale device (lower revision) can therefore never blindly
+ * clobber newer cloud data — the previous behaviour that caused progress loss.
+ *
+ * - No cloud row yet        → insert.
+ * - local.revision > cloud  → conditional update guarded by `.lt(revision)`
+ *                             (guards against a racing writer between the read
+ *                             and the write; 0 rows updated ⇒ conflict).
+ * - local.revision <= cloud → conflict (cloud is same-or-newer; do not push).
+ */
 export async function pushProjectToCloud(
   project: SavedProject,
   userId: string
-): Promise<boolean> {
-  if (!supabase) return false;
-  const { error } = await supabase
+): Promise<PushResult> {
+  if (!supabase) return { status: 'skipped' };
+
+  const localRevision = project.revision ?? 0;
+
+  const { data: existing, error: fetchErr } = await supabase
     .from('projects')
-    .upsert(toCloud(project, userId), { onConflict: 'id' });
-  if (error) {
-    console.error('[Stitchify] Cloud push failed:', error.message);
-    return false;
+    .select('revision')
+    .eq('id', project.id)
+    .maybeSingle();
+
+  if (fetchErr) {
+    console.error('[Stitchify] Cloud push pre-check failed:', fetchErr.message);
+    return { status: 'error' };
   }
-  return true;
+
+  // No cloud row yet — insert it.
+  if (!existing) {
+    const { error } = await supabase.from('projects').insert(toCloud(project, userId));
+    if (error) {
+      // A concurrent insert may have created the row first — treat as conflict.
+      console.error('[Stitchify] Cloud insert failed:', error.message);
+      return { status: 'conflict', cloudRevision: 0 };
+    }
+    return { status: 'pushed' };
+  }
+
+  const cloudRevision = (existing as { revision: number }).revision ?? 0;
+
+  // Cloud is same-or-newer than us → pushing would discard newer cloud work.
+  if (cloudRevision >= localRevision) {
+    return { status: 'conflict', cloudRevision };
+  }
+
+  // We are strictly ahead — update, but only if the cloud revision is still
+  // below ours (defends against a writer that raced us since the read above).
+  const { data: updated, error } = await supabase
+    .from('projects')
+    .update(toCloud(project, userId))
+    .eq('id', project.id)
+    .lt('revision', localRevision)
+    .select('id');
+
+  if (error) {
+    console.error('[Stitchify] Cloud update failed:', error.message);
+    return { status: 'error' };
+  }
+  if (!updated || updated.length === 0) {
+    // Someone advanced the cloud revision between our read and write.
+    return { status: 'conflict', cloudRevision };
+  }
+  return { status: 'pushed' };
 }
 
 export async function fetchCloudProjects(userId: string): Promise<SavedProject[]> {

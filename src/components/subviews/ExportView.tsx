@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useStore, totalStitches } from '../../store';
+import { useRef, useState } from 'react';
+import { useStore, totalStitches, type DeviceImportResult } from '../../store';
 import SubviewHeader from './SubviewHeader';
 import ProGate from '../ProGate';
 import { createShareLink, supabase } from '../../lib/supabase';
@@ -8,6 +8,8 @@ export default function ExportView() {
   const exportPng    = useStore((s) => s.exportPng);
   const exportJson   = useStore((s) => s.exportJson);
   const exportPdf    = useStore((s) => s.exportPdf);
+  const saveToDevice   = useStore((s) => s.saveToDevice);
+  const loadFromDevice = useStore((s) => s.loadFromDevice);
   const pattern      = useStore((s) => s.pattern);
   const activeProject = useStore((s) => s.activeProject);
   const doneStitches = useStore((s) => s.doneStitches);
@@ -77,6 +79,23 @@ export default function ExportView() {
       exportJson();
       setExporting(null);
     }, 50);
+  }
+
+  const deviceFileRef = useRef<HTMLInputElement>(null);
+  const [importResult, setImportResult] = useState<DeviceImportResult | null>(null);
+
+  function doSaveToDevice() {
+    setExporting('device');
+    setTimeout(() => {
+      saveToDevice();
+      setExporting(null);
+    }, 50);
+  }
+
+  async function onDeviceFile(file: File) {
+    setImportResult(null);
+    const result = await loadFromDevice(file);
+    setImportResult(result);
   }
 
   async function doExportPdf() {
@@ -259,6 +278,63 @@ export default function ExportView() {
             >
               {exporting === 'json' ? 'Saving…' : `Save "${activeProject?.name ?? 'pattern'}.stitch.json"`}
             </button>
+          </section>
+
+          <hr className="border-gray-200" />
+
+          {/* ── Save / Load to Device (cloud-independent backup) ── */}
+          <section className="export-section">
+            <h3 className="export-section-title">Save / Load to Device</h3>
+            <p className="export-section-desc">
+              A full local backup you control — pattern, colors, and every completed
+              stitch. Independent of cloud sync. Use it to snapshot your progress and
+              to restore if a sync ever overwrites your work.
+            </p>
+
+            <button
+              className="btn-primary mt-3 w-full"
+              onClick={doSaveToDevice}
+              disabled={exporting === 'device'}
+            >
+              {exporting === 'device' ? 'Saving…' : 'Save to Device'}
+            </button>
+
+            <input
+              ref={deviceFileRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) onDeviceFile(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              className="btn-secondary mt-2 w-full"
+              onClick={() => deviceFileRef.current?.click()}
+            >
+              Load from Device
+            </button>
+
+            {importResult && (
+              <div
+                className={`mt-3 rounded p-3 text-sm ${
+                  importResult.ok
+                    ? 'bg-green-50 border border-green-200 text-green-700'
+                    : 'bg-red-50 border border-red-200 text-red-600'
+                }`}
+              >
+                <p>{importResult.message}</p>
+                {importResult.warnings.length > 0 && (
+                  <ul className="mt-2 list-disc pl-5 text-xs text-amber-600">
+                    {importResult.warnings.map((w, i) => (
+                      <li key={i}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
           </section>
 
           <hr className="border-gray-200" />

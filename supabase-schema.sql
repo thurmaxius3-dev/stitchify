@@ -17,8 +17,16 @@ create table if not exists public.projects (
   active_dmc_indices integer[],
   origin_x        integer not null default 0,
   origin_y        integer not null default 0,
-  updated_at      timestamptz not null default now()
+  updated_at      timestamptz not null default now(),
+  -- Monotonic per-project edit counter for optimistic-concurrency sync.
+  -- A push only lands when it strictly advances this value, so a stale device
+  -- can never clobber newer cloud progress.
+  revision        integer not null default 0
 );
+
+-- Existing deployments: add the column if the table predates the revision system.
+alter table public.projects
+  add column if not exists revision integer not null default 0;
 
 -- Index for fast per-user queries
 create index if not exists projects_user_id_updated_at
