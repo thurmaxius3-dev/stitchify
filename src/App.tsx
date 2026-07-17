@@ -19,6 +19,7 @@ import { MilestoneToast } from './components/MilestoneToast';
 import { JournalView } from './components/subviews/JournalView';
 import { WrappedView } from './components/subviews/WrappedView';
 import { EditingElsewhereBanner } from './components/EditingElsewhereBanner';
+import { SyncConflictBanner } from './components/SyncConflictBanner';
 
 function ProgressFooter() {
   const doneStitches = useStore((s) => s.doneStitches);
@@ -90,6 +91,7 @@ export default function App() {
       {activeSubview === 'wip-journal' && <JournalView />}
       {activeSubview === 'wrapped' && <WrappedView />}
       <EditingElsewhereBanner />
+      <SyncConflictBanner />
       <MilestoneToast />
     </div>
   );

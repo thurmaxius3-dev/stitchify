@@ -27,6 +27,11 @@ export interface ActiveProject {
   progress?: number;
   stitched?: number;
   total?: number;
+  // Concurrency tracking for the currently-open project. Mirrors the fields on
+  // SavedProject so the in-memory copy (which can be ahead of IndexedDB while a
+  // debounced save is pending) is the source of truth for conflict decisions.
+  revision?: number;
+  syncedRevision?: number;
 }
 
 export type TabId = 'edit' | 'palette' | 'view' | 'share';

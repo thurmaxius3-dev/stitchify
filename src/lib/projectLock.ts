@@ -61,13 +61,16 @@ export async function claimLock(
   if (existing) {
     const expired = new Date(existing.expires_at) < now;
     const sameDevice = existing.device_id === deviceId;
-    const sameUser   = existing.user_id === userId;
 
-    if (!expired && !sameDevice && !sameUser) {
-      // Another user's device holds a valid lock
+    if (!expired && !sameDevice) {
+      // A valid lock is held by a DIFFERENT device — including another device
+      // of the *same* user. This is the exact case that caused data loss: two
+      // of the user's own devices editing the same project concurrently and
+      // clobbering each other on sync. Surface the read-only banner so the user
+      // consciously takes over instead of silently racing.
       return 'taken';
     }
-    // Same device, same user, or expired — we can take it over
+    // Same device, or an expired lock — safe to (re)claim.
   }
 
   // Upsert our lock

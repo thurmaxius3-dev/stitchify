@@ -38,6 +38,14 @@ export interface SavedProject {
   originY: number;
   updatedAt: number;        // Date.now()
   syncedAt: number | null;  // last successful cloud push
+  // Monotonic per-project edit counter. Incremented on every local save.
+  // Unlike `updatedAt` (wall-clock save time), this reflects data *generation*,
+  // so a stale device can never produce a "newer" value than a device that has
+  // made more edits. Used for optimistic-concurrency conflict detection.
+  revision: number;
+  // The `revision` value at the last *successful* cloud push (or last pull).
+  // If `revision > syncedRevision`, this copy has local edits not yet in cloud.
+  syncedRevision: number;
 }
 
 let _db: IDBDatabase | null = null;
@@ -86,6 +94,18 @@ function tx(
   return db.transaction(storeName, mode).objectStore(storeName);
 }
 
+/**
+ * Backfill revision fields for projects saved before the revision system
+ * existed. Missing values become 0, which is a safe, in-sync baseline: the
+ * first local edit bumps `revision` to 1, and any equal-revision cloud copy
+ * is treated as already-synced rather than a conflict.
+ */
+function normalizeProject(p: SavedProject): SavedProject {
+  if (typeof p.revision !== 'number') p.revision = 0;
+  if (typeof p.syncedRevision !== 'number') p.syncedRevision = p.revision;
+  return p;
+}
+
 export async function saveProject(project: SavedProject): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
@@ -102,7 +122,7 @@ export async function loadAllProjects(): Promise<SavedProject[]> {
     const store = tx(db, STORE_PROJECTS, 'readonly');
     const req = store.index('updatedAt').getAll();
     req.onsuccess = () => {
-      const results: SavedProject[] = req.result ?? [];
+      const results: SavedProject[] = (req.result ?? []).map(normalizeProject);
       // newest first
       resolve(results.sort((a, b) => b.updatedAt - a.updatedAt));
     };
@@ -115,7 +135,7 @@ export async function loadProject(id: string): Promise<SavedProject | null> {
   return new Promise((resolve, reject) => {
     const store = tx(db, STORE_PROJECTS, 'readonly');
     const req = store.get(id);
-    req.onsuccess = () => resolve(req.result ?? null);
+    req.onsuccess = () => resolve(req.result ? normalizeProject(req.result) : null);
     req.onerror = () => reject(req.error);
   });
 }

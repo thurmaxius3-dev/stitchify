@@ -17,6 +17,7 @@ import type {
 } from './lib/types';
 import {
   loadAllProjects,
+  loadProject as dbLoadProject,
   saveProject as dbSaveProject,
   deleteProject as dbDeleteProject,
   renameProject as dbRenameProject,
@@ -28,7 +29,7 @@ import {
   type SavedProject,
   type JournalEntry,
 } from './lib/db';
-import { scheduleAutoSave, flushAutoSave, setCloudUser } from './lib/autoSave';
+import { scheduleAutoSave, flushAutoSave, setCloudUser, onSyncEvent } from './lib/autoSave';
 import {
   loadStreakData,
   saveStreakData,
@@ -131,6 +132,11 @@ function buildSnapshot(s: StitchifyState): SavedProject {
     originY: s.pattern.originY,
     updatedAt: Date.now(),
     syncedAt: null,
+    // Revision is advanced by triggerAutoSave before the snapshot is built,
+    // so read (don't increment) it here. syncedRevision carries through so the
+    // save layer can tell whether this copy has unsynced edits.
+    revision: s.activeProject.revision ?? 0,
+    syncedRevision: s.activeProject.syncedRevision ?? 0,
   };
 }
 
@@ -209,6 +215,14 @@ export interface StitchifyState {
   acquireLock: () => Promise<void>;
   releaseActiveLock: () => Promise<void>;
   takeOverActiveLock: () => Promise<void>;
+
+  // Sync conflict (both this device and the cloud advanced independently).
+  // When set, the app surfaces a banner instead of silently overwriting either
+  // side. A device backup of the local copy is written automatically first.
+  syncConflict: { projectId: string; localRevision: number; cloudRevision: number } | null;
+  resolveSyncConflictKeepLocal: () => Promise<void>;
+  resolveSyncConflictUseCloud: () => Promise<void>;
+  dismissSyncConflict: () => void;
 
   // Actions
   set: (patch: Partial<StitchifyState>) => void;
@@ -355,6 +369,51 @@ export const useStore = create<StitchifyState>((set, get) => ({
   // Presence lock
   lockStatus: 'unlocked',
   lockHolder: null,
+
+  syncConflict: null,
+
+  resolveSyncConflictKeepLocal: async () => {
+    const { syncConflict, activeProject } = get();
+    if (!syncConflict) return;
+    // Make the local copy authoritative: jump its revision past the cloud's so
+    // the next push wins. The cloud copy was already auto-backed-up when the
+    // conflict was detected, so the other device's work remains recoverable.
+    const revision = syncConflict.cloudRevision + 1;
+    if (activeProject.id === syncConflict.projectId) {
+      set({
+        activeProject: { ...activeProject, revision, syncedRevision: 0 },
+        syncConflict: null,
+      });
+      get().triggerAutoSave();
+    } else {
+      const local = await dbLoadProject(syncConflict.projectId);
+      if (local) {
+        local.revision = revision;
+        local.syncedRevision = 0;
+        await dbSaveProject(local);
+      }
+      set({ syncConflict: null });
+    }
+  },
+
+  resolveSyncConflictUseCloud: async () => {
+    const { syncConflict } = get();
+    if (!syncConflict) return;
+    const { cloudUser } = get();
+    if (cloudUser) {
+      const cloud = (await fetchCloudProjects(cloudUser.id)).find(
+        (p) => p.id === syncConflict.projectId
+      );
+      if (cloud) {
+        await dbSaveProject(cloud);
+        await get().refreshSavedProjects();
+        if (get().activeProject.id === cloud.id) get().loadProject(cloud.id);
+      }
+    }
+    set({ syncConflict: null });
+  },
+
+  dismissSyncConflict: () => set({ syncConflict: null }),
 
   acquireLock: async () => {
     const { activeProject, cloudUser } = get();
@@ -676,6 +735,8 @@ export const useStore = create<StitchifyState>((set, get) => ({
         progress: meta.progress,
         stitched: meta.stitched,
         total: meta.total,
+        revision: meta.revision ?? 0,
+        syncedRevision: meta.syncedRevision ?? 0,
       },
       doneStitches: done,
       doneVersion,
@@ -719,6 +780,8 @@ export const useStore = create<StitchifyState>((set, get) => ({
       progress: project.progress,
       stitched: project.stitched,
       total: project.total,
+      revision: project.revision ?? 0,
+      syncedRevision: project.syncedRevision ?? 0,
     });
 
     // Claim the presence lock (non-blocking)
@@ -770,6 +833,9 @@ export const useStore = create<StitchifyState>((set, get) => ({
       doneMatrix: new Array(source.doneMatrix.length).fill(0),
       progress: 0,
       stitched: 0,
+      // New lineage — reset the revision counter.
+      revision: 0,
+      syncedRevision: 0,
     };
     await dbSaveProject(copy);
     set((s) => ({ savedProjects: [copy, ...s.savedProjects] }));
@@ -786,7 +852,11 @@ export const useStore = create<StitchifyState>((set, get) => ({
   triggerAutoSave: () => {
     const s = get();
     if (!s.activeProject.id) return;
-    const snapshot = buildSnapshot(s);
+    // Advance the monotonic revision on every edit so the snapshot records a
+    // strictly newer data generation than any previously-saved copy.
+    const revision = (s.activeProject.revision ?? 0) + 1;
+    set({ activeProject: { ...s.activeProject, revision } });
+    const snapshot = buildSnapshot(get());
     scheduleAutoSave(snapshot);
   },
 
@@ -1209,6 +1279,11 @@ export const useStore = create<StitchifyState>((set, get) => ({
       originY: Number.isFinite(Number(src.originY)) ? Number(src.originY) : 0,
       updatedAt: Date.now(),
       syncedAt: null,
+      // A manual restore is an explicit "make this the truth" action, so give it
+      // a revision guaranteed to exceed any small counter already in the cloud.
+      // syncedRevision 0 marks it as unsynced so it pushes up on the next save.
+      revision: Date.now(),
+      syncedRevision: 0,
     };
 
     try {
@@ -1375,10 +1450,110 @@ async function bootstrap() {
   });
 }
 
+// ─── Revision-based cloud reconciliation ─────────────────────────────────────
+
+// Dedupe automatic pre-overwrite backups so a repeated focus/visibility sync
+// doesn't spam the Downloads folder for the same conflict.
+const _conflictBackedUp = new Set<string>();
+
+function buildBackupJson(project: SavedProject): string {
+  const backup = {
+    format: 'stitchify-project-backup',
+    schemaVersion: DEVICE_BACKUP_SCHEMA_VERSION,
+    exportedAt: new Date().toISOString(),
+    reason: 'auto-backup-before-sync-conflict',
+    project,
+    meta: { progressPct: Math.round((project.progress || 0) * 1000) / 10 },
+  };
+  return JSON.stringify(backup, null, 2);
+}
+
+/** Write a device backup of the local copy before any potentially destructive
+ *  sync decision, so local progress is always recoverable. */
+function autoBackupLocal(project: SavedProject, cloudRevision: number) {
+  const key = `${project.id}:${project.revision}:${cloudRevision}`;
+  if (_conflictBackedUp.has(key)) return;
+  _conflictBackedUp.add(key);
+  try {
+    const filename = `stitchify-${slugify(project.name)}-conflict-${backupTimestamp()}.json`;
+    triggerDownload(filename, buildBackupJson(project));
+  } catch (err) {
+    console.error('[Stitchify] Auto-backup before conflict failed:', err);
+  }
+}
+
+/** Effective local revision info, preferring the in-memory active copy (which
+ *  can be ahead of IndexedDB while a debounced save is pending). */
+function localRevisionInfo(cloudId: string, local: SavedProject | undefined) {
+  const ap = useStore.getState().activeProject;
+  if (ap.id === cloudId) {
+    return {
+      revision: ap.revision ?? local?.revision ?? 0,
+      syncedRevision: ap.syncedRevision ?? local?.syncedRevision ?? 0,
+    };
+  }
+  return {
+    revision: local?.revision ?? 0,
+    syncedRevision: local?.syncedRevision ?? 0,
+  };
+}
+
+/**
+ * Reconcile one cloud project against local state using revision numbers.
+ * Returns true if the local IDB copy was updated (pulled from cloud).
+ *
+ * Concurrency guarantee: local data is NEVER overwritten by a cloud copy whose
+ * revision is not strictly greater than the local revision. When both sides
+ * advanced independently (local has unsynced edits AND cloud is also ahead) we
+ * refuse to overwrite, write an automatic device backup, and raise a conflict
+ * for the user to resolve — nothing is ever silently discarded.
+ */
+async function reconcileCloudProject(
+  cloud: SavedProject,
+  local: SavedProject | undefined,
+  hotReload: boolean
+): Promise<boolean> {
+  const isActive = useStore.getState().activeProject.id === cloud.id;
+
+  // Brand-new project from another device — just take it.
+  if (!local && !isActive) {
+    await dbSaveProject(cloud);
+    return true;
+  }
+
+  const { revision: localRevision, syncedRevision } = localRevisionInfo(cloud.id, local);
+
+  if (cloud.revision > localRevision) {
+    const hasUnsyncedLocalEdits = localRevision > syncedRevision;
+    if (hasUnsyncedLocalEdits) {
+      // True conflict — both sides advanced. Preserve local, back it up, warn.
+      const backupSource = local ?? (isActive ? buildSnapshot(useStore.getState()) : undefined);
+      if (backupSource) autoBackupLocal(backupSource, cloud.revision);
+      useStore.setState({
+        syncConflict: {
+          projectId: cloud.id,
+          localRevision,
+          cloudRevision: cloud.revision,
+        },
+      });
+      return false;
+    }
+    // Cloud is strictly ahead and we have no unsynced edits — safe to pull.
+    await dbSaveProject(cloud);
+    if (hotReload && isActive) {
+      await useStore.getState().refreshSavedProjects();
+      useStore.getState().loadProject(cloud.id);
+    }
+    return true;
+  }
+
+  // cloud.revision <= localRevision → local is ahead or equal; keep local.
+  return false;
+}
+
 /**
  * Lightweight foreground sync — runs when the app is foregrounded or focused.
  * Does NOT set cloudRestoring (no spinner) to keep it seamless.
- * If the currently open project has a newer version in cloud, hot-reloads it.
  */
 async function syncFromCloud(userId: string) {
   try {
@@ -1390,17 +1565,8 @@ async function syncFromCloud(userId: string) {
 
     let anyUpdated = false;
     for (const cloud of cloudProjects) {
-      const local = localMap.get(cloud.id);
-      if (!local || cloud.updatedAt > local.updatedAt) {
-        await dbSaveProject(cloud);
-        anyUpdated = true;
-
-        // If this is the currently open project, hot-reload it in memory
-        const activeId = useStore.getState().activeProject.id;
-        if (activeId === cloud.id) {
-          useStore.getState().loadProject(cloud.id);
-        }
-      }
+      const updated = await reconcileCloudProject(cloud, localMap.get(cloud.id), true);
+      if (updated) anyUpdated = true;
     }
 
     if (anyUpdated) {
@@ -1421,16 +1587,11 @@ async function restoreFromCloud(userId: string) {
     const cloudProjects = await fetchCloudProjects(userId);
 
     if (cloudProjects.length > 0) {
-      // Load current local state
       const localProjects = await loadAllProjects();
       const localMap = new Map(localProjects.map((p) => [p.id, p]));
 
       for (const cloud of cloudProjects) {
-        const local = localMap.get(cloud.id);
-        // Write to local IDB if: not present locally, OR cloud is newer
-        if (!local || cloud.updatedAt > local.updatedAt) {
-          await dbSaveProject(cloud);
-        }
+        await reconcileCloudProject(cloud, localMap.get(cloud.id), true);
       }
     }
 
@@ -1443,5 +1604,36 @@ async function restoreFromCloud(userId: string) {
     useStore.setState({ cloudRestoring: false });
   }
 }
+
+// React to push outcomes emitted by the auto-save layer.
+onSyncEvent((e) => {
+  const ap = useStore.getState().activeProject;
+  if (e.type === 'pushed') {
+    // Record that the cloud now holds up to this revision (never downgrade).
+    if (ap.id === e.projectId) {
+      const syncedRevision = Math.max(ap.syncedRevision ?? 0, e.revision);
+      useStore.setState({ activeProject: { ...ap, syncedRevision } });
+    }
+    const sc = useStore.getState().syncConflict;
+    if (sc && sc.projectId === e.projectId) useStore.setState({ syncConflict: null });
+  } else if (e.type === 'conflict') {
+    // Our push was rejected because the cloud already advanced. Back up local
+    // and surface the conflict rather than letting the pull path silently win.
+    (async () => {
+      const s = useStore.getState();
+      const backup = s.activeProject.id === e.projectId
+        ? buildSnapshot(s)
+        : await dbLoadProject(e.projectId);
+      if (backup) autoBackupLocal(backup, e.cloudRevision);
+      useStore.setState({
+        syncConflict: {
+          projectId: e.projectId,
+          localRevision: e.localRevision,
+          cloudRevision: e.cloudRevision,
+        },
+      });
+    })();
+  }
+});
 
 bootstrap();
