@@ -1,0 +1,20 @@
+﻿import os
+from flask import Flask
+from .blueprints.example import example_bp
+from .config import CONFIG_MAP
+from .extensions import db, migrate
+
+
+def create_app(config_name: str | None = None) -> Flask:
+    app = Flask(__name__, instance_relative_config=True)
+
+    env_name = config_name or os.getenv("APP_ENV") or os.getenv("FLASK_ENV") or "development"
+    config_class = CONFIG_MAP.get(env_name, CONFIG_MAP["development"])
+    app.config.from_object(config_class)
+
+    db.init_app(app)
+    migrate.init_app(app, db)
+
+    app.register_blueprint(example_bp)
+
+    return app
