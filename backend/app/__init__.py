@@ -1,6 +1,7 @@
 ﻿import os
 from flask import Flask
 from .blueprints.example import example_bp
+from .blueprints.health import health_bp
 from .config import CONFIG_MAP
 from .extensions import db, migrate
 
@@ -16,5 +17,6 @@ def create_app(config_name: str | None = None) -> Flask:
     migrate.init_app(app, db)
 
     app.register_blueprint(example_bp)
+    app.register_blueprint(health_bp)
 
     return app
