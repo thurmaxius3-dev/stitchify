@@ -1,7 +1,7 @@
 ﻿import re
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import IntegrityError
-from werkzeug.security import generate_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from app.extensions import db
 from app.models import User
@@ -76,3 +76,38 @@ def register():
             "created_at": user.created_at.isoformat(),
         }
     ), 201
+
+
+@auth_bp.post("/login")
+def login():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return _error_response("validation_error", "Request body must be valid JSON.", 400)
+
+    email = data.get("email")
+    password = data.get("password")
+
+    if not isinstance(email, str) or not isinstance(password, str):
+        return _error_response(
+            "validation_error",
+            "Both 'email' and 'password' are required and must be strings.",
+            400,
+        )
+
+    email = email.strip().lower()
+
+    user = User.query.filter_by(email=email).first()
+    if user is None or not check_password_hash(user.password_hash, password):
+        return _error_response(
+            "invalid_credentials",
+            "Invalid email or password.",
+            401,
+        )
+
+    return jsonify(
+        {
+            "id": user.id,
+            "email": user.email,
+            "created_at": user.created_at.isoformat(),
+        }
+    ), 200
