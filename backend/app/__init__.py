@@ -16,6 +16,9 @@ def create_app(config_name: str | None = None) -> Flask:
     db.init_app(app)
     migrate.init_app(app, db)
 
+    with app.app_context():
+        from . import models  # noqa: F401
+
     app.register_blueprint(example_bp)
     app.register_blueprint(health_bp)
 
