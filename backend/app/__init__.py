@@ -1,5 +1,6 @@
 ﻿import os
 from flask import Flask
+from .blueprints.auth import auth_bp
 from .blueprints.example import example_bp
 from .blueprints.health import health_bp
 from .config import CONFIG_MAP
@@ -19,6 +20,7 @@ def create_app(config_name: str | None = None) -> Flask:
     with app.app_context():
         from . import models  # noqa: F401
 
+    app.register_blueprint(auth_bp)
     app.register_blueprint(example_bp)
     app.register_blueprint(health_bp)
 
