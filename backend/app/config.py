@@ -7,6 +7,9 @@ load_dotenv()
 class BaseConfig:
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     JWT_SECRET = os.getenv("JWT_SECRET", "dev-secret-change-me")
+    JWT_ACCESS_TOKEN_LIFETIME_SECONDS = int(
+        os.getenv("JWT_ACCESS_TOKEN_LIFETIME_SECONDS", "3600")
+    )
 
 
 class DevelopmentConfig(BaseConfig):
