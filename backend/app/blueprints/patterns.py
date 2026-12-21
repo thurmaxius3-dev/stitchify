@@ -87,3 +87,26 @@ def list_patterns():
         }
         for pattern in patterns
     ]), 200
+
+
+@patterns_bp.get("/<int:pattern_id>")
+@require_auth
+def get_pattern(pattern_id):
+    pattern = db.session.get(Pattern, pattern_id)
+    if pattern is None:
+        return jsonify({
+            "code": "not_found",
+            "message": "Pattern not found."
+        }), 404
+
+    return jsonify({
+        "id": pattern.id,
+        "user_id": pattern.user_id,
+        "title": pattern.title,
+        "width": pattern.width,
+        "height": pattern.height,
+        "total_stitches": pattern.total_stitches,
+        "completed_stitches": pattern.completed_stitches,
+        "status": pattern.status,
+        "created_at": pattern.created_at.isoformat(),
+    }), 200
