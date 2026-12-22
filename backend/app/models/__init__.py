@@ -21,6 +21,8 @@ class User(db.Model):
         default=lambda: datetime.now(timezone.utc),
     )
 
+    patterns = db.relationship("Pattern", back_populates="user", lazy=True)
+
 
 class Pattern(db.Model):
     __tablename__ = "patterns"
@@ -53,3 +55,5 @@ class Pattern(db.Model):
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
     )
+
+    user = db.relationship("User", back_populates="patterns")
