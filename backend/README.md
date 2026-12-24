@@ -1,49 +1,55 @@
-﻿# Stitchify Backend
+﻿## Run with Docker Compose + Postgres
+...paste your markdown here...
+## Run with Docker Compose + Postgres
 
-Flask backend API for Stitchify pattern and cross-stitch progress tracking.
+Run the Flask/Gunicorn backend alongside a PostgreSQL 16 database using Docker Compose.
 
-## Setup
-
-1. Clone the repository and move into the backend directory:
-
-```powershell
-git clone https://github.com/thurmaxius3-dev/stitchify.git
+### 1. Clone and enter the backend directory
+```bash
+git clone <your-repo-url>
 cd stitchify/backend
 ```
 
-2. Create and activate a virtual environment:
+### 2. Configure environment variables
+Copy the example environment file and fill in real values:
+- **PowerShell:** `Copy-Item .env.example .env`
+- **macOS/Linux/Git Bash:** `cp .env.example .env`
 
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
+Set values for:
+- `JWT_SECRET`
+- `POSTGRES_DB`
+- `POSTGRES_USER`
+- `POSTGRES_PASSWORD`
+
+> **Note:** Never commit `.env` to Git (it is ignored by `.gitignore`). Compose automatically overrides `DATABASE_URL` inside the `web` container to connect to the `db` service.
+
+### 3. Build and start the services
+```bash
+docker compose up --build -d
+```
+Wait a few seconds for `db` (Postgres) to report healthy and `web` (Gunicorn) to start listening on port `8000`.
+
+### 4. Run database migrations
+Once both containers are running, apply the Alembic migrations inside the `web` container:
+```bash
+docker compose exec web flask db upgrade
 ```
 
-3. Install dependencies:
+### 5. Verify the API
+Check the health endpoint:
+- **PowerShell:** `curl.exe -i http://localhost:8000/health`
+- **macOS/Linux:** `curl -i http://localhost:8000/health`
 
-```powershell
-pip install -r requirements.txt
-```
+Expected response: `200 OK` with `{"status": "ok"}`.
 
-4. Run the Flask development server:
+You can also test auth and persistence by registering and logging in a user via `POST /auth/register` and `POST /auth/login`.
 
-```powershell
-flask --app app run --debug
-```
-
-## Environment Variables
-
-A template file named `.env.example` lives in the `backend` root directory. Copy it to a local `.env` file before running the server:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Update the values in `.env` as needed:
-
-- `APP_ENV`: Sets the active configuration mode (`development`, `testing`, or `production`).
-- `JWT_SECRET`: Secret key used for signing authentication tokens (replace `change-me` in production).
-- `DATABASE_URL`: Database connection string used by SQLAlchemy (defaults to `sqlite:///dev.db` for local development).
-
-## Migrations
-
-Flask-Migrate is wired into the application extensions, but this project does not use database migrations yet. In development, the local SQLite database (`sqlite:///dev.db`) is created automatically inside `instance/` when the app runs.
+### 6. Stopping the stack
+- Stop containers and **keep** database data (named volume `postgres_data` is preserved):
+  ```bash
+  docker compose down
+  ```
+- Stop containers and **wipe** all database data:
+  ```bash
+  docker compose down -v
+  ```
