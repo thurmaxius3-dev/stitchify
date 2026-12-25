@@ -16,6 +16,11 @@ def create_app(config_name: str | None = None) -> Flask:
     config_class = CONFIG_MAP.get(env_name, CONFIG_MAP["development"])
     app.config.from_object(config_class)
 
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+        "pool_pre_ping": True,
+        "pool_recycle": 300,
+    }
+
     db.init_app(app)
     migrate.init_app(app, db)
 
